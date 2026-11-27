@@ -1,0 +1,24 @@
+name: Terminal regression tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked Windows dependencies
+        run: python -m pip install --require-hashes -r requirements-windows-py312.lock
+      - name: Python tests use mocked MT5 and temporary state
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Frontend tests
+        shell: pwsh
+        run: |
+          $tests = @(Get-ChildItem tests -Filter '*.test.js' | ForEach-Object FullName)
+          if ($tests.Count -gt 0) { node --test @tests; if ($LASTEXITCODE) { exit $LASTEXITCODE } }

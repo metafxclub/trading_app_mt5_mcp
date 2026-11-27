@@ -4,3 +4,15 @@ __pycache__/
 .venv/
 *.dpapi
 .env
+.env.*
+.local/
+state/
+*.sqlite*
+*.db*
+journal.jsonl
+settings.json
+execution-ledger*
+*.log
+dist/
+build/
+test-results/

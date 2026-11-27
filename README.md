@@ -1,65 +1,65 @@
-# MCP Terminal
+# Metafxclub MCP Terminal
 
-A small local web app that talks to MetaTrader 5's built-in MCP server: Market Watch quotes, candlestick charts,
-and a trading panel that sends orders into MT5. No Expert Advisor is involved; MT5's Journal shows each order with
-Source `127.0.0.1` (the MCP server).
+A local Windows dashboard for MetaTrader 5's built-in MCP server. Quotes, candles, positions, history and a guarded manual trading panel without an EA. Based on [omesbooks/trading_app_mt5_mcp](https://github.com/omesbooks/trading_app_mt5_mcp).
 
-## Run
+## Install and open
 
-1. In MT5: Tools > Options > MCP > enable the internal server, allow trading through MCP, and turn on Algo Trading.
-2. Windows, Python 3.11+. Once: `python -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`.
-   Then double-click `start_terminal.cmd` (uses `.venv` here, else `..\repo\.venv` of the TradingAgents web app,
-   else `python` on PATH), or run `.venv\Scripts\python.exe server.py`. It opens http://127.0.0.1:8790.
-3. First time: ⚙ Settings > paste the API Key from the top of MT5's MCP tab > "บันทึก & ทดสอบ".
-   The key is stored encrypted with Windows DPAPI in `~/.mcp-terminal/mt5_mcp_token.dpapi` (this app only, never in
-   this folder). If the TradingAgents web app has a saved key, it is copied once on the first start; after that the
-   two apps keep separate keys.
-4. To unplug the connected MT5 (or switch terminal): Settings > "⟲ Reset การเชื่อมต่อ" ends the MCP session, deletes
-   this app's key and sets the URL back to `http://127.0.0.1:22346/mcp`; the tick box also restores max lot, magic,
-   comment and demo only. Positions and orders in MT5 are not touched, nor is the web app's key.
+Use Windows x64 and Python 3.12. Enable MCP in your intended MT5 terminal and start with a demo account.
 
-## What it does
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-windows-py312.lock
+.\start_terminal.cmd
+```
 
-| Part | Detail |
+Open **http://127.0.0.1:8790/**. In Settings enter the key from your own MT5 MCP settings. Default MCP address: `http://127.0.0.1:22346/mcp`. Credentials are encrypted with Windows DPAPI. No credential is imported from another application automatically. MT5 permissions remain under your control.
+
+The bundled chart needs no CDN. Startup verifies its SHA-256; the HTTP app enforces a restrictive Content Security Policy and local Host checks. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Update and private state
+
+Stop only this dashboard, update source, run tests and restart `start_terminal.cmd`. Do not stop MT5 or delete private state. The launcher preserves an existing `.local/state` directory in place; otherwise it uses `%USERPROFILE%\.mcp-terminal`. An absolute `MCP_TERMINAL_HOME` overrides that choice. Private state is never part of the repository.
+
+For a background launch use `.venv\Scripts\python.exe -I -B terminal_launcher.py --no-browser`. `MCP_TERMINAL_PORT` can select another loopback port. Do not expose this dashboard through a public proxy.
+
+## Trading and recovery
+
+- Demo-only is on by default. Every mutation rechecks exact account identity and permissions. Account changes invalidate prepared actions.
+- Market/pending orders, SL/TP edits, full-position close and pending cancellation depend on the connected tool schema. Unsupported fields are rejected instead of silently dropped.
+- Quote freshness, price precision, volume and risk limits are checked on the backend. Missing data or unsupported calculation modes fail closed.
+- Every mutation has a durable request ID and expected account identity. SQLite records the intent before dispatch; the same intent is never sent again.
+- Timeouts, disconnects, partial results and ambiguous replies are not confirmed fills. The original request survives browser reload and is reconciled using GET only. An unresolved request blocks further writes on that account.
+- Tickets are decimal strings. Numeric MCP arguments outside exact representability are refused.
+- Omitted SL/TP keeps the existing level; explicit zero removes it. Partial close and nonzero Magic Number are refused when the current schema cannot express them.
+
+If execution is unknown, **do not resend with a new request ID**. Keep the receipt and inspect the same account's MT5 history. Only matching evidence can resolve the result; absence from truncated history does not prove failure. Preserve the ledger, but never publish account data or credentials.
+
+Risk estimates describe price movement to SL. Fees, swap, gaps and slippage can change realized loss. The software does not guarantee execution, profitability or uninterrupted operation.
+
+## AI Trade Council integration
+
+HQ can consume local read APIs and closed-candle metadata without receiving the MT5 API key. The currently observed MT5 MCP market-order schema lacks Magic Number, an explicit slippage limit and a margin/order-check operation. Automated callers must expose these capability gaps and block execution when required guards cannot be enforced. Manual dashboard trading is not proof of automated guard parity.
+
+## Tests
+
+Regression tests use mocked MCP and temporary state. They do not submit broker orders.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
+node --test tests/frontend.test.js
+```
+
+Coverage includes protocol ambiguity, connection loss after dispatch, duplicate requests, exact tickets, stale/account-mismatched data, UI request races and offline asset integrity. GitHub Actions runs the suites on Windows.
+
+## Source layout
+
+| File | Responsibility |
 |---|---|
-| Market Watch | symbols shown in MT5 Market Watch, bid/ask every 3 s, click to select |
-| Chart | candles from `get_chart_history` (M1..D1, 500 bars, new bars every 2 s), broker server time; lines for open positions (entry / SL / TP), pending orders, the SL/TP/price being typed, and the ask |
-| Trading panel | Market BUY/SELL at the live bid/ask; Buy pending / Sell pending, with Limit or Stop chosen from the price (buy below ask = Buy Limit, above = Buy Stop; sell above bid = Sell Limit, below = Sell Stop), shown live and decided again by the server from the quote at send time; volume with the symbol's step; SL/TP as price or points; ⌖ picks a price from the chart; estimated risk / target / R:R in the account currency (when the symbol's profit currency is the account currency); confirm dialog (on by default) |
-| Lot size | "Lot คงที่" (type the lot), "Risk %" (of balance, at most 10 %) or "Risk เงิน" (account currency). In the risk modes the lot = risk ÷ (SL distance × contract size × profit-currency rate), rounded down to the symbol's step, kept between its minimum and both maximums (symbol, app max lot); the rate comes from the terminal's own quote (e.g. USDCHF for AUDCHF on a USD account, showing the pair in Market Watch if needed, or via USD). The panel previews it (POST /api/size); the server computes it again from the live price when the order is sent. An SL is required; a risk smaller than the minimum lot's loss is refused |
-| Draggable lines | "📏 เส้น SL/TP ฝั่ง BUY / SELL" (market) or "📏 แสดงเส้น SL/TP" (pending) puts SL at 1.5 × and TP at 3 × the average bar range of the last 14 bars and draws them thick with ↕; drag them (and the pending price line) on the chart, the fields and the risk estimate follow. Dragging an open position's or a pending order's SL or TP line opens a confirm box; OK sends `trade_modify_sl_tp`, Cancel puts the line back. A second click on the same side button (or "✕ ซ่อนเส้น SL/TP" for pending) hides all draft lines, the pending price line too; the price stays in its field |
-| Bottom tabs | positions (edit SL/TP, close), pending orders (edit SL/TP, delete), 7-day history, the app's own order journal |
+| `server.py` | API, account/quote/risk checks and receipts |
+| `execution_store.py` | Durable execution intents and recovery |
+| `mcp_client.py` | Allowlisted MCP protocol and DPAPI credentials |
+| `index.html` | UI and persisted intent recovery |
+| `terminal_launcher.py`, `web_security.py` | Local startup and verified assets |
+| `tests/` | Offline regression checks |
 
-## Safety
-
-- Listens on 127.0.0.1 only. POSTs need the header `X-MCP-Terminal: 1` and, when the browser sends an Origin, this
-  app's own origin, so another web page cannot post orders to it.
-- MCP client allowlist (`mcp_client.ALLOWED`): read tools, the five order tools (market, pending, modify SL/TP,
-  close one position, delete one order) and showing a symbol. Tester, chart, file and web-request tools are refused
-  before a request is made. The MT5 server URL must be on this computer.
-- Each order is checked before it is sent: symbol known to the terminal, live quote, volume within the symbol's
-  min/max/step and the app's max lot (Settings, default 1.0), SL/TP on the correct side (plus the stops level),
-  pending price on the correct side of the market.
-- **Demo only** is on by default: orders are refused unless MT5 reports a demo account. Turning it off asks for
-  confirmation.
-- Every order request and MT5's reply is appended to `~/.mcp-terminal/journal.jsonl`.
-
-## Files
-
-- `server.py`: FastAPI app and order checks. Env overrides for testing: `MCP_TERMINAL_PORT`, `MCP_TERMINAL_HOME`,
-  `MCP_TERMINAL_URL`, `MT5_MCP_TOKEN`.
-- `mcp_client.py`: MCP JSON-RPC client (session reuse, allowlist, DPAPI key).
-- `index.html`: the page (TradingView lightweight-charts 4.2.0 from unpkg, so the first load needs internet).
-
-## Known limits
-
-- Risk sizing uses contract size x price move, which is how MT5 prices forex and CFD symbols; symbols priced by
-  tick value (futures-style calc modes) may differ.
-
-- A pending order's own price cannot be changed: MT5's MCP offers no tool for it (trade_modify_sl_tp changes SL/TP
-  only). Delete it and place a new one.
-
-- Argument names for pending orders, close and delete are taken from the tool schemas MT5 publishes (`tools/list`)
-  and were tested against a stand-in server, not yet against the real terminal.
-- Risk estimate is shown only when the symbol's profit currency equals the account currency (e.g. XAUUSD, EURUSD on
-  a USD account); cross pairs show "-".
-- Polling, not streaming: quotes 1 s, bars 2 s, positions 2 s.
+Only source and public assets belong in Git. Exclude `.local`, `.venv`, `.env`, DPAPI files, account history, logs, settings and execution ledgers from published files.

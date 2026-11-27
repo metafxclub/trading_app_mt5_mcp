@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MCP Terminal</title>
-<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<script src="/assets/lightweight-charts.js"></script>
 <style>
 :root{--bg:#0b111e;--pn:#111a2c;--pn2:#0e1626;--ln:#1f2c45;--tx:#dce5f4;--mu:#8190ad;--am:#f5a524;--gn:#22c55e;--rd:#ef4444;--bl:#3b82f6;
   --mono:ui-monospace,Consolas,"Cascadia Mono",monospace}
@@ -114,7 +114,7 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--
     <div id="ctool">
       <span class="sym" id="c-sym">-</span>
       <span id="tfs"></span>
-      <span class="mu" id="c-info"></span>
+      <span class="mu" id="c-info"></span><button id="chart-retry" class="mini" hidden>โหลดกราฟอีกครั้ง</button>
     </div>
     <div id="chart"><div id="pickhint">คลิกบนกราฟเพื่อเลือกราคา (Esc ยกเลิก)</div></div>
   </section>
@@ -122,6 +122,9 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--
   <section class="box" id="trade">
     <h2>Trading panel</h2>
     <div id="tp">
+      <div class="est am" id="trade-readiness" role="status">กำลังตรวจบัญชีและราคา…</div>
+      <div class="est" id="execution-status" role="status" hidden></div>
+      <button id="execution-check" hidden>ตรวจผลคำสั่งเดิม (ไม่ส่งซ้ำ)</button>
       <label class="f">ประเภทคำสั่ง
         <select id="o-kind">
           <option value="market">Market (ส่งทันที)</option>
@@ -178,7 +181,7 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--
       <button data-t="hist">ประวัติ</button>
       <button data-t="jrn">Journal ของแอป</button>
     </div>
-    <div id="tabbody"></div>
+    <div id="open-freshness" class="mu" role="status"></div><div id="tabbody"></div>
   </section>
 </main>
 
@@ -189,7 +192,7 @@ label.f{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--
   <h3 style="margin:0">Settings</h3>
   <label class="f">MT5 MCP server URL<input id="s-url"></label>
   <label class="f">API key (จาก MT5 Tools &gt; Options &gt; MCP ช่อง API Key ด้านบน)<input id="s-key" type="password" autocomplete="off" placeholder="วาง key ใหม่ที่นี่ (เว้นว่าง = ใช้ key เดิม)"></label>
-  <div class="note" id="s-keystat"></div>
+  <div class="note" id="s-keystat"></div><div class="note" id="s-capabilities"></div>
   <label class="f">Max lot ต่อออเดอร์ (กันพิมพ์ผิด)<input id="s-max" class="num" inputmode="decimal"></label>
   <label class="f">Magic number (0 = ไม่ใส่)<input id="s-magic" class="num" inputmode="numeric"></label>
   <label class="f">Comment เริ่มต้น<input id="s-cmt" maxlength="24"></label>
@@ -209,18 +212,75 @@ const $=id=>document.getElementById(id);
 const TFS=["M1","M5","M15","M30","H1","H4","D1"];
 const ls=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v)}catch(e){return null}};
 const st={draftSide:null,pendLine:true,bars:[],drag:null,targets:[],sym:ls("mt-sym")||"",tf:ls("mt-tf")||"M15",spec:null,quote:null,lastBar:0,lines:[],pick:null,tab:"pos",
-  open:{positions:[],orders:[]},edits:{},acct:null,mode:"price",symbols:[],prev:{},loadingChart:false,chartKey:""};
+  open:{positions:[],orders:[]},edits:{},acct:null,mode:"price",symbols:[],prev:{},loadingChart:false,chartKey:"",quoteSeq:0,quoteAt:0,quoteError:"",chartSeq:0,chartFailures:0,chartRetryAt:0,
+  statusSeq:0,statusAt:0,accountRevision:0,openSeq:0,openAt:0,openError:"",sizeSeq:0,sending:false,intent:null,intentError:"",executionChecking:false,tabSeq:0};
 
 async function api(path,body){
-  const opt=body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json","X-MCP-Terminal":"1"},body:JSON.stringify(body)};
-  const r=await fetch(path,opt);let j=null;try{j=await r.json()}catch(e){}
-  if(!r.ok){const d=j&&j.detail;throw new Error(typeof d==="string"?d:(d?JSON.stringify(d):`HTTP ${r.status}`))}
-  return j;
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),body===undefined?15000:45000);
+  const opt=body===undefined?{signal:controller.signal}:{method:"POST",signal:controller.signal,headers:{"Content-Type":"application/json","X-MCP-Terminal":"1"},body:JSON.stringify(body)};
+  try{
+    const r=await fetch(path,opt);let j=null;try{j=await r.json()}catch(e){}
+    if(!r.ok){const d=j&&j.detail;const e=new Error(typeof d==="string"?d:(d?JSON.stringify(d):`HTTP ${r.status}`));e.status=r.status;e.payload=j;throw e}
+    return j;
+  }finally{clearTimeout(timer)}
 }
 const digits=()=>Number(st.spec?.digits??5);
 const fmt=(x,d=digits())=>x==null||isNaN(x)?"-":Number(x).toFixed(d);
 const money=x=>x==null||isNaN(x)?"-":Number(x).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+
+const INTENT_KEY="mcp-terminal.pending-intent.v1";
+const validIdentity=x=>typeof x==="string"&&/^[a-f0-9]{64}$/i.test(x);
+const validRequest=x=>typeof x==="string"&&/^[a-z0-9_.:-]{8,80}$/i.test(x);
+function restoreIntent(){
+  try{const raw=localStorage.getItem(INTENT_KEY);if(!raw)return;const v=JSON.parse(raw);
+    if(!validRequest(v.request_id)||!validIdentity(v.expected_account))throw Error("invalid");st.intent=v;
+  }catch(e){st.intentError="ข้อมูลคำสั่งที่ค้างในเบราว์เซอร์อ่านไม่ได้ โปรดตรวจ Journal และ MT5 ก่อนเริ่มงานใหม่"}
+}
+restoreIntent();
+function persistIntent(v){
+  if(v){const raw=JSON.stringify(v);localStorage.setItem(INTENT_KEY,raw);if(localStorage.getItem(INTENT_KEY)!==raw)throw Error("บันทึกรหัสคำสั่งไม่ได้ จึงยังไม่ส่งคำสั่ง");}
+  else localStorage.removeItem(INTENT_KEY);
+  st.intent=v;
+}
+function blockedReason(path="/api/order/market",ignoreIntent=false){
+  if(st.intentError)return st.intentError;
+  if(st.sending||(!ignoreIntent&&(st.intent||st.status?.execution?.blocked)))return "รอตรวจผลคำสั่งเดิม ห้ามส่งซ้ำหรือเริ่มคำสั่งใหม่";
+  if(!st.status?.connected||!st.statusAt||Date.now()-st.statusAt>12000||!validIdentity(st.acct?.identity))return "บัญชีขาดการเชื่อมต่อหรือข้อมูลบัญชีเก่า กำลังตรวจใหม่";
+  if(st.status.trading_ready!==true)return st.status.blocked_reason||"MT5 ยังไม่ยืนยันว่าพร้อมรับคำสั่ง";
+  const capability=path.split("/").pop();
+  if(st.status.capabilities?.[capability]!==true)return `MCP นี้ไม่รองรับ ${capability}`;
+  if(capability==="market"||capability==="pending"){
+    if(!st.quote||st.quote.symbol!==st.sym||st.quote.quote_fresh!==true||!st.quoteAt||Date.now()-st.quoteAt>5000)return st.quoteError||st.quote?.freshness_reason||"ราคาเก่าหรือยังไม่ยืนยัน กำลังรอราคาใหม่";
+  }else if(!st.openAt||Date.now()-st.openAt>7000||st.open.account_identity!==st.acct.identity)return "รายการ MT5 เก่าหรือยังไม่ยืนยัน กำลังโหลดใหม่";
+  return "";
+}
+function updateControls(){
+  const reason=blockedReason();$("trade-readiness").textContent=reason||"บัญชีและราคาปัจจุบันพร้อม · ผลคำสั่งต้องยืนยันจาก MT5";
+  $("trade-readiness").className="est "+(reason?"am":"mu");
+  document.querySelectorAll("#mkt-btns button").forEach(b=>b.disabled=!!reason);
+  const pk=pendingType($("o-kind").value,Number($("o-price").value));
+  $("place-pending").disabled=!!blockedReason("/api/order/pending")||!pk?.kind;
+  document.querySelectorAll("#tabbody button").forEach(b=>{const action=b.dataset.close?"close":b.dataset.del?"delete":"modify";b.disabled=!!blockedReason("/api/position/"+action)});
+  const stale=!st.openAt||Date.now()-st.openAt>7000;
+  $("open-freshness").textContent=st.openError||(stale?"ข้อมูลรายการยังไม่ยืนยัน/เก่า — ปิดการแก้ไขชั่วคราว":"");
+  const locked=!!(st.intent||st.sending||st.intentError||st.status?.execution?.blocked);
+  $("s-save").disabled=$("s-reset").disabled=locked;
+  $("execution-check").hidden=!st.intent;$("execution-check").disabled=st.executionChecking||st.sending;
+  if(st.intent){$("execution-status").hidden=false;$("execution-status").textContent=`รอตรวจผลคำสั่ง ${st.intent.request_id} · ยังไม่ยืนยันว่าเปิด/ปิดสำเร็จ ตรวจคำสั่งเดิมเท่านั้น ไม่ส่งซ้ำ`}
+  $("s-magic").disabled=st.status?.capabilities?.magic!==true;
+}
+function invalidateQuote(reason="กำลังรอราคาใหม่"){
+  st.quoteSeq++;st.quote=null;st.quoteAt=0;st.quoteError=reason;st.sizeSeq++;st.sized={};st.pick=null;
+  $("pickhint").style.display="none";$("q-bid").textContent=$("q-ask").textContent="-";$("q-spread").textContent=reason;
+  if(askLine){candles.removePriceLine(askLine);askLine=null}updateControls();
+}
+function exactTicket(value){
+  if(typeof value==="string"&&/^[1-9][0-9]*$/.test(value))return value;
+  if(typeof value==="number"&&Number.isSafeInteger(value)&&value>0)return String(value);
+  return "";
+}
 
 /* ---------- chart ---------- */
 const chart=LightweightCharts.createChart($("chart"),{autoSize:true,
@@ -237,30 +297,30 @@ $("tfs").addEventListener("click",e=>{const b=e.target.closest("[data-tf]");if(!
 
 async function loadChart(full){
   if(!st.sym)return;
-  const key=st.sym+"|"+st.tf;
-  if(full||key!==st.chartKey){
-    st.chartKey=key;st.lastBar=0;candles.setData([]);
-    $("c-info").textContent="กำลังโหลดแท่งเทียน…";
-    try{
-      const d=await api(`/api/candles/${encodeURIComponent(st.sym)}?tf=${st.tf}&bars=500`);
-      if(key!==st.chartKey)return;
-      candles.applyOptions({priceFormat:{type:"price",precision:digits(),minMove:Math.pow(10,-digits())}});
-      candles.setData(d.bars);st.bars=d.bars.slice(-60);st.lastBar=d.bars.length?d.bars[d.bars.length-1].time:0;
-      chart.timeScale().scrollToRealTime();
-      $("c-info").textContent=d.bars.length?`${d.bars.length} แท่ง · เวลาตามเซิร์ฟเวอร์โบรกเกอร์`:"ไม่มีข้อมูลแท่งเทียน (ตลาดปิดหรือ MT5 ยังไม่ได้โหลดประวัติ)";
-    }catch(e){$("c-info").textContent="โหลดกราฟไม่ได้: "+e.message}
-    drawLines();return;
-  }
-  if(!st.lastBar||st.loadingChart)return;
-  st.loadingChart=true;
+  const key=st.sym+"|"+st.tf,account=st.accountRevision;
+  if(full||key!==st.chartKey){st.chartKey=key;st.chartSeq++;st.loadingChart=false;st.lastBar=0;st.bars=[];st.chartFailures=0;st.chartRetryAt=0;candles.setData([])}
+  if(st.loadingChart||Date.now()<st.chartRetryAt||st.chartFailures>=5)return;
+  const seq=++st.chartSeq,initial=!st.lastBar;
+  st.loadingChart=true;$("chart-retry").hidden=true;
+  if(initial)$("c-info").textContent="กำลังโหลดแท่งเทียน…";
+  const current=()=>seq===st.chartSeq&&key===st.chartKey&&account===st.accountRevision;
   try{
-    const d=await api(`/api/candles/${encodeURIComponent(st.sym)}?tf=${st.tf}&since=${st.lastBar}`);
-    if(key===st.chartKey)for(const b of d.bars){if(b.time>=st.lastBar){candles.update(b);st.lastBar=b.time;if(st.bars.length&&st.bars[st.bars.length-1].time===b.time)st.bars[st.bars.length-1]=b;else{st.bars.push(b);st.bars=st.bars.slice(-60)}}}
-  }catch(e){}finally{st.loadingChart=false}
+    const d=await api(`/api/candles/${encodeURIComponent(st.sym)}?tf=${st.tf}&${initial?"bars=500":"since="+st.lastBar}`);
+    if(!current())return;
+    if(d.account_identity!==st.acct?.identity)throw Error("กราฟไม่ตรงกับบัญชีปัจจุบัน");
+    if(!Array.isArray(d.bars)||!d.bars.length){if(initial)throw Error("ยังไม่มีแท่งเทียนจาก MT5");return}
+    candles.applyOptions({priceFormat:{type:"price",precision:digits(),minMove:Math.pow(10,-digits())}});
+    if(initial){candles.setData(d.bars);st.bars=d.bars.slice(-60);st.lastBar=d.bars.at(-1).time;chart.timeScale().scrollToRealTime()}
+    else for(const b of d.bars){if(b.time>=st.lastBar){candles.update(b);st.lastBar=b.time;if(st.bars.at(-1)?.time===b.time)st.bars[st.bars.length-1]=b;else{st.bars.push(b);st.bars=st.bars.slice(-60)}}}
+    st.chartFailures=0;st.chartRetryAt=0;$("c-info").textContent="แท่งเทียนจาก MT5 · เวลาตามเซิร์ฟเวอร์โบรกเกอร์";drawLines();
+  }catch(e){if(current()){st.chartFailures++;st.chartRetryAt=Date.now()+Math.min(30000,1000*2**st.chartFailures);
+    $("c-info").textContent=`กราฟยังไม่พร้อม: ${e.message} · ${st.chartFailures<5?"กำลังลองใหม่อัตโนมัติ":"ลองอัตโนมัติครบ 5 ครั้ง กดโหลดใหม่"}`;$("chart-retry").hidden=false}}
+  finally{if(current())st.loadingChart=false}
 }
+$("chart-retry").onclick=()=>loadChart(true);
 
-function sideOf(row){const t=String(row.type??"").toLowerCase();return t.includes("buy")||t==="0"?"buy":"sell"}
-function ticketOf(row){return row.ticket??row.position??row.order??row.identifier}
+function sideOf(row){const t=String(row.type??"").toLowerCase();return t.includes("buy")||t==="0"?"buy":t.includes("sell")||t==="1"?"sell":"unknown"}
+function ticketOf(row){return exactTicket(row.ticket??row.position??row.order??row.identifier)}
 function drawLines(){
   if(st.drag)return;                       // never rebuild lines under the mouse
   for(const l of st.lines)candles.removePriceLine(l);st.lines=[];st.targets=[];
@@ -330,6 +390,7 @@ function hit(e){
 }
 function startDrag(e){
   if(st.pick)return;const t=hit(e);if(!t)return;
+  if(!t.kind.startsWith("draft")&&blockedReason("/api/position/modify")){msg(false,blockedReason("/api/position/modify"));return}
   e.preventDefault();e.stopPropagation();
   if(t.kind.startsWith("draft"))toPriceMode();
   st.drag=t;chart.applyOptions({handleScroll:false,handleScale:false});box.style.cursor="ns-resize";
@@ -355,25 +416,17 @@ function endDrag(){
   st.drag=null;chart.applyOptions({handleScroll:true,handleScale:true});box.style.cursor="";
   if(t.kind.startsWith("pos")){
     const p=t.pos,sl=t.kind==="pos-sl"?t.price:p.sl,tp=t.kind==="pos-tp"?t.price:p.tp;
-    ask("แก้ SL/TP (ลากจากกราฟ)",`#${p.ticket} ${p.symbol} ${p.side.toUpperCase()}\nSL ${sl?fmt(sl):"ไม่ตั้ง"}   TP ${tp?fmt(tp):"ไม่ตั้ง"}\n(เดิม SL ${p.sl?fmt(p.sl):"-"}  TP ${p.tp?fmt(p.tp):"-"})`,async()=>{
-      try{const r=await api("/api/position/modify",{symbol:p.symbol,ticket:Number(p.ticket),sl:sl||null,tp:tp||null});
-        msg(r.ok,(r.ok?"แก้แล้ว ✓ ":"MT5 ไม่รับ: ")+replyText(r));refreshOpen()}catch(e){msg(false,e.message);drawLines()}},drawLines);
-    return;
+    confirmMutation("แก้ SL/TP (ลากจากกราฟ)",`#${p.ticket} ${p.symbol}\nSL ${sl?fmt(sl):"ไม่ตั้ง"}   TP ${tp?fmt(tp):"ไม่ตั้ง"}`,
+      "/api/position/modify",{symbol:p.symbol,ticket:p.ticket,sl:sl||0,tp:tp||0},drawLines);return;
   }
-  if(t.kind.startsWith("ord")){
-    const o=t.ord;
-    modifyOrder(o,t.kind==="ord-sl"?t.price:o.sl,t.kind==="ord-tp"?t.price:o.tp,"แก้ SL/TP ของ pending (ลากจากกราฟ)",drawLines);
-    return;
-  }
+  if(t.kind.startsWith("ord")){const o=t.ord;modifyOrder(o,t.kind==="ord-sl"?t.price:o.sl,t.kind==="ord-tp"?t.price:o.tp,"แก้ SL/TP ของ pending (ลากจากกราฟ)",drawLines);return}
   drawLines();scheduleSize();
 }
 function modifyOrder(o,sl,tp,title,cancel){
-  const was=st.open.orders.find(x=>String(ticketOf(x))===String(o.ticket))||{};
-  ask(title,`#${o.ticket} ${o.symbol} ${String(was.type||o.type||"").replace("_"," ").toUpperCase()} @ ${fmt(was.price_open)}\nSL ${sl?fmt(sl):"ไม่ตั้ง"}   TP ${tp?fmt(tp):"ไม่ตั้ง"}\n(เดิม SL ${Number(was.sl)?fmt(was.sl):"-"}  TP ${Number(was.tp)?fmt(was.tp):"-"})`,async()=>{
-    try{const r=await api("/api/order/modify",{symbol:o.symbol,ticket:Number(o.ticket),sl:sl||null,tp:tp||null});
-      if(r.ok)delete st.edits[o.ticket];msg(r.ok,(r.ok?"แก้ pending แล้ว ✓ ":"MT5 ไม่รับ: ")+replyText(r));refreshOpen()}
-    catch(e){msg(false,e.message);drawLines()}},cancel);
+  confirmMutation(title,`#${o.ticket} ${o.symbol}\nSL ${sl?fmt(sl):"ไม่ตั้ง"}   TP ${tp?fmt(tp):"ไม่ตั้ง"}`,
+    "/api/order/modify",{symbol:o.symbol,ticket:exactTicket(o.ticket),sl:sl||0,tp:tp||0},cancel);
 }
+
 window.addEventListener("mouseup",endDrag,true);
 window.addEventListener("touchend",endDrag,true);
 window.addEventListener("blur",endDrag);
@@ -383,21 +436,28 @@ chart.subscribeClick(p=>{
   if(!st.pick||!p.point)return;
   const price=candles.coordinateToPrice(p.point.y);if(price==null)return;
   const el=$(st.pick);
-  if(st.mode==="points"&&st.pick!=="o-price"){const ref=refPrice();el.value=Math.round(Math.abs(price-ref)/(st.spec.point||1e-5))}
+  if(st.mode==="points"&&st.pick!=="o-price"){
+    const lv=levels(),ref=refPrice();
+    if(!lv.side||!ref){msg(false,"เลือกฝั่ง BUY หรือ SELL ก่อนเลือกระยะ points จากกราฟ");return}
+    const direction=(lv.side==="buy"?1:-1)*(st.pick==="o-sl"?-1:1);
+    if((price-ref)*direction<=0){msg(false,"ระดับที่เลือกอยู่ผิดด้านของราคาเข้า สำหรับฝั่งและ SL/TP ที่เลือก");return}
+    el.value=Math.round(Math.abs(price-ref)/(st.spec?.point||1e-5));
+  }
   else el.value=Number(price).toFixed(digits());
   if(st.pick==="o-price")st.pendLine=true;
-  st.pick=null;$("pickhint").style.display="none";updateEstimate();drawLines();
+  st.pick=null;$("pickhint").style.display="none";updateEstimate();drawLines();scheduleSize();
 });
 document.querySelectorAll("[data-pick]").forEach(b=>b.addEventListener("click",()=>{st.pick=b.dataset.pick;$("pickhint").style.display="block"}));
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){st.pick=null;$("pickhint").style.display="none";closeModal()}});
 
 /* ---------- market watch ---------- */
 async function loadSymbols(){
+  const account=st.accountRevision;
   try{
-    st.symbols=await api("/api/symbols");
+    const symbols=await api("/api/symbols");if(account!==st.accountRevision)return;st.symbols=symbols;
     if(!st.sym&&st.symbols.length){selectSymbol(st.symbols[0].symbol)}
     renderWatch();
-  }catch(e){$("wlist").innerHTML=`<div class="empty">${esc(e.message)}</div>`}
+  }catch(e){if(account!==st.accountRevision)return;$("wlist").innerHTML=`<div class="empty">${esc(e.message)}</div>`}
 }
 function renderWatch(){
   const f=$("wfilter").value.trim().toUpperCase();
@@ -414,31 +474,38 @@ $("wlist").addEventListener("click",e=>{const r=e.target.closest("[data-s]");if(
 
 async function selectSymbol(sym){
   st.sym=sym;ls("mt-sym",sym);$("c-sym").textContent=sym;st.spec=st.symbols.find(s=>s.symbol===sym)||null;
-  $("o-sl").value="";$("o-tp").value="";$("o-price").value="";st.draftSide=null;st.pendLine=true;markSide();
-  renderWatch();await loadQuote();loadChart(true);
+  invalidateQuote();closeModal();$("o-sl").value="";$("o-tp").value="";$("o-price").value="";st.draftSide=null;st.pendLine=true;markSide();
+  renderWatch();loadChart(true);await loadQuote();
 }
 
 /* ---------- quote + panel ---------- */
 async function loadQuote(){
   if(!st.sym)return;
+  const sym=st.sym,seq=++st.quoteSeq,account=st.accountRevision;
+  const current=()=>seq===st.quoteSeq&&sym===st.sym&&account===st.accountRevision;
   try{
-    const q=await api(`/api/quote/${encodeURIComponent(st.sym)}`);
-    st.spec=q;st.quote=q;
+    const q=await api(`/api/quote/${encodeURIComponent(sym)}`);
+    if(!current())return;
+    if(q.symbol!==sym)throw Error("ราคาไม่ตรงกับ symbol ที่เลือก");
+    if(q.account_identity!==st.acct?.identity)throw Error("ราคาไม่ตรงกับบัญชีปัจจุบัน");
+    st.spec=q;st.quote=q;st.quoteAt=Date.now();st.quoteError=q.quote_fresh===true?"":q.freshness_reason||"ยังยืนยันความใหม่ของราคาไม่ได้";
     $("q-bid").textContent=fmt(q.bid);$("q-ask").textContent=fmt(q.ask);
     const sp=q.bid&&q.ask&&q.point?Math.round((q.ask-q.bid)/q.point):q.spread;
-    $("q-spread").textContent=`spread ${sp??"-"} points`;
+    $("q-spread").textContent=`spread ${sp??"-"} points${st.quoteError?" · "+st.quoteError:""}`;
     $("v-info").textContent=`min ${q.volume_min??"-"} · step ${q.volume_step??"-"} · max ${q.volume_max??"-"} · contract ${q.contract_size??"-"}`;
-    if(askLine)candles.removePriceLine(askLine);
-    if(q.ask)askLine=candles.createPriceLine({price:q.ask,color:"#64748b",lineWidth:1,lineStyle:3,axisLabelVisible:true,title:"ask"});
+    if(askLine)candles.removePriceLine(askLine);askLine=null;
+    if(q.ask)askLine=candles.createPriceLine({price:q.ask,color:"#64748b",lineWidth:1,lineStyle:3,axisLabelVisible:true,title:q.quote_fresh?"ask":"ask (เก่า/ยังไม่ยืนยัน)"});
     if($("o-kind").value!=="market"&&!$("o-price").value)$("o-price").value=defaultPending();
     updateEstimate();if($("o-kind").value!=="market")drawLines();
-  }catch(e){$("q-spread").textContent=e.message}
+  }catch(e){if(current())invalidateQuote(e.message)}
+  finally{if(current())updateControls()}
 }
 function refPrice(){
   const kind=$("o-kind").value,q=st.quote||{};
   if(kind!=="market")return Number($("o-price").value)||null;
-  return null;
+  return st.draftSide==="buy"?q.ask:st.draftSide==="sell"?q.bid:null;
 }
+
 function levels(side){
   const kind=$("o-kind").value,q=st.quote||{},pt=st.spec?.point||0;
   const s=side||(kind==="market"?st.draftSide:(kind.startsWith("buy")?"buy":"sell"));
@@ -457,7 +524,7 @@ function estimate(sides){
   const lines=[];
   for(const side of sides){
     const lv=levels(side);if(!lv.price)continue;
-    const z=st.size!=="fixed"?st.sized[side]:null,vol=st.size==="fixed"?(Number($("o-vol").value)||0):(z?.volume||0);
+    const z=st.size!=="fixed"&&st.sizedKey===sizeKey()&&Date.now()-st.sizedAt<=5000?st.sized[side]:null,vol=st.size==="fixed"?(Number($("o-vol").value)||0):(z?.volume||0);
     // money per 1.0 price move per lot in the account currency: from the server's sizing (any pair) or contract size
     const unit=z&&q.point?z.money_per_point/q.point:(sameCcy?cs:null);
     const risk=lv.sl&&unit?Math.abs(lv.price-lv.sl)*unit*vol:null,gain=lv.tp&&unit?Math.abs(lv.tp-lv.price)*unit*vol:null;
@@ -476,6 +543,7 @@ function updateEstimate(){
     $("place-pending").textContent=pk&&pk.kind?`วาง ${pk.label}`:"วางคำสั่ง pending";
     $("place-pending").disabled=!(pk&&pk.kind);
   }
+  updateControls();
 }
 function defaultPending(){       // one average bar away, on the Limit side; the line can be dragged anywhere
   const q=st.quote||{},a=atr()||200*(st.spec?.point||1e-5),buy=$("o-kind").value==="buy";
@@ -483,12 +551,12 @@ function defaultPending(){       // one average bar away, on the Limit side; the
 }
 ["o-vol","o-sl","o-tp","o-price"].forEach(id=>$(id).addEventListener("input",()=>{if(id==="o-price")st.pendLine=true;updateEstimate();drawLines();scheduleSize()}));
 $("lvlmode").addEventListener("click",e=>{const b=e.target.closest("[data-m]");if(!b||b.dataset.m===st.mode)return;
-  setMode(b.dataset.m);$("o-sl").value="";$("o-tp").value="";updateEstimate();drawLines()});
+  setMode(b.dataset.m);$("o-sl").value="";$("o-tp").value="";updateEstimate();drawLines();scheduleSize()});
 $("o-kind").addEventListener("change",()=>{const m=$("o-kind").value==="market";
   $("price-row").hidden=m;$("ptype").hidden=m;$("mkt-btns").hidden=!m;$("place-pending").hidden=m;$("o-price").value="";
   $("draftside").hidden=!m;$("btn-lines").hidden=m;st.draftSide=null;st.pendLine=true;$("o-sl").value="";$("o-tp").value="";markSide();
   if(!m&&st.quote)$("o-price").value=defaultPending();
-  updateEstimate();drawLines()});
+  updateEstimate();drawLines();scheduleSize()});
 function stepVol(dir){const q=st.spec||{},step=q.volume_step||0.01,min=q.volume_min||step;
   let v=Number($("o-vol").value)||min;v=Math.max(min,v+dir*step);$("o-vol").value=Number(v.toFixed(8));updateEstimate()}
 $("v-up").onclick=()=>stepVol(1);$("v-dn").onclick=()=>stepVol(-1);
@@ -506,22 +574,76 @@ function msg(ok,text){const m=$("o-msg");m.className="msg "+(ok?"ok":"err");m.te
 function replyText(r){const v=r.reply;if(typeof v==="string")return v;if(!v)return "";
   const c=v.retcode??v.result?.retcode,cm=v.comment??v.result?.comment??v.message;return [c!=null?`retcode ${c}`:"",cm||""].filter(Boolean).join(" · ")||JSON.stringify(v).slice(0,200)}
 
+function receiptResolved(r){
+  return r?.verified===true&&["filled","placed","partial","completed","rejected"].includes(r.execution_state);
+}
+function receiptMessage(r){
+  const state=r?.execution_state||"unknown",detail=replyText(r||{}),ticket=exactTicket(r?.ticket);
+  const labels={filled:"MT5 ยืนยันเปิดรายการแล้ว",placed:"MT5 ยืนยันวาง pending แล้ว (ยังไม่ใช่ fill)",partial:"MT5 ยืนยันผลบางส่วน",completed:"MT5 ยืนยันคำสั่งเสร็จแล้ว",rejected:"คำสั่งถูกปฏิเสธ"};
+  return `${receiptResolved(r)?labels[state]:"ยังไม่ยืนยันผลคำสั่ง — ตรวจรายการเดิม ห้ามส่งซ้ำ"}${ticket?" · ticket "+ticket:""}${detail?" · "+detail:""}`;
+}
+function applyReceipt(r){
+  if(!st.intent||r?.request_id!==st.intent.request_id)return false;
+  if(r.account_identity&&r.account_identity!==st.intent.expected_account){msg(false,"ผลคำสั่งไม่ตรงกับบัญชีของคำสั่งเดิม หยุดตรวจและห้ามส่งซ้ำ");return false}
+  const settled=receiptResolved(r);
+  msg(settled&&r.execution_state!=="rejected",receiptMessage(r));
+  $("execution-status").hidden=false;$("execution-status").textContent=`${st.intent.request_id} · ${receiptMessage(r)}`;
+  if(settled){
+    try{persistIntent(null)}catch(e){st.intentError="ยืนยันผลแล้ว แต่ลบรหัสคำสั่งที่ค้างในเบราว์เซอร์ไม่ได้ โปรดตรวจพื้นที่จัดเก็บ"}
+    st.edits={};
+  }
+  updateControls();return settled;
+}
+function confirmMutation(title,description,path,body,cancel){
+  const reason=blockedReason(path);if(reason){msg(false,reason);cancel?.();return}
+  const expected=st.acct.identity;
+  // The account pinned before confirmation cannot change while the dialog is open.
+  ask(title,description+`\n\nบัญชี ${st.acct.type||"?"} · ${st.acct.server||""}`,()=>submitMutation(path,body,expected),cancel);
+}
+async function submitMutation(path,body,expected){
+  const reason=blockedReason(path);if(reason){msg(false,reason);return}
+  if(expected!==st.acct.identity){msg(false,"บัญชีเปลี่ยนหลังเปิดหน้าต่างยืนยัน กรุณาตรวจและยืนยันใหม่");return}
+  if(body.ticket!==undefined&&!exactTicket(body.ticket)){msg(false,"Ticket ไม่ถูกต้องหรือสูญเสียความแม่นยำ ยังไม่ส่งคำสั่ง");return}
+  const request_id="ui-"+crypto.randomUUID();
+  const intent={request_id,expected_account:expected,path,created_at:new Date().toISOString()};
+  try{persistIntent(intent)}catch(e){msg(false,e.message);return}
+  st.sending=true;updateControls();msg(true,"กำลังส่งคำสั่งหนึ่งครั้ง และรอยืนยันผลจาก MT5…");
+  try{
+    const r=await api(path,{...body,request_id,expected_account:expected});
+    applyReceipt(r);
+  }catch(e){
+    const error=typeof e.payload?.detail==="object"?e.payload.detail:e.payload;
+    const receipt=error?.receipt||e.payload?.receipt||(error?.dispatched===false&&error?.execution_state==="rejected"?error:null);
+    if(receipt)applyReceipt(receipt);
+    else if(error?.request_id===request_id&&error?.dispatched===false&&validRequest(error?.blocking_request_id)){
+      // Another tab's pending intent owns the account lock. Our request never dispatched.
+      // Reconcile that original receipt; never retry this request with a different ID.
+      try{persistIntent({...intent,request_id:error.blocking_request_id});msg(false,`มีคำสั่งเดิม ${error.blocking_request_id} รอยืนยัน • ตรวจผลเดิมเท่านั้น ไม่มีการส่งคำสั่งนี้`)}
+      catch(storageError){msg(false,storageError.message)}
+    }else msg(false,`ยังไม่ยืนยันผลคำสั่ง ${request_id}: ${e.message} · ห้ามส่งซ้ำ กดตรวจผลคำสั่งเดิม`);
+  }finally{st.sending=false;updateControls();refreshOpen();loadStatus()}
+}
+async function refreshExecution(){
+  if(!st.intent||st.sending||st.executionChecking)return;
+  const id=st.intent.request_id;st.executionChecking=true;updateControls();
+  try{const r=await api(`/api/execution/${encodeURIComponent(id)}`);applyReceipt(r)}
+  catch(e){msg(false,`ยังตรวจผล ${id} ไม่ได้: ${e.message} · คำสั่งเดิมยังถูกล็อก ไม่มีการส่งซ้ำ`)}
+  finally{st.executionChecking=false;updateControls()}
+}
+$("execution-check").onclick=refreshExecution;
 document.querySelectorAll("#mkt-btns button").forEach(b=>b.addEventListener("click",()=>{
   const side=b.dataset.side,lv=levels(side),sz=sizing(side,lv);if(!sz)return;
   const body={symbol:st.sym,side,...sz.body,sl:lv.sl,tp:lv.tp,comment:$("o-cmt").value||null};
-  ask("ยืนยันคำสั่ง Market",`${side.toUpperCase()} ${sz.text} ${st.sym}\nราคาตอนนี้  ${fmt(lv.price)}\nSL ${fmt(lv.sl)}   TP ${fmt(lv.tp)}\nบัญชี ${st.acct?.type||"?"}\n\n${estimate([side])}`,
-    async()=>{msg(true,"กำลังส่ง…");try{const r=await api("/api/order/market",body);
-      msg(r.ok,(r.ok?`ส่งแล้ว ✓ ${r.volume??""} lot ticket ${r.ticket??"-"}  `:"MT5 ไม่รับคำสั่ง: ")+replyText(r));refreshOpen()}catch(e){msg(false,e.message)}});
+  confirmMutation("ยืนยันคำสั่ง Market",`${side.toUpperCase()} ${sz.text} ${st.sym}\nราคาตอนนี้ ${fmt(lv.price)}\nSL ${fmt(lv.sl)}   TP ${fmt(lv.tp)}\n\n${estimate([side])}`,"/api/order/market",body);
 }));
 $("place-pending").onclick=()=>{
   const side=$("o-kind").value,lv=levels(),pk=pendingType(side,lv.price);
-  if(!pk||!pk.kind){msg(false,"ตั้งราคา pending ให้ต่างจากราคาตลาดก่อน");return}
+  if(!pk?.kind){msg(false,"ตั้งราคา pending ให้ต่างจากราคาตลาดก่อน");return}
   const sz=sizing(side,lv);if(!sz)return;
   const body={symbol:st.sym,side,price:lv.price,...sz.body,sl:lv.sl,tp:lv.tp,comment:$("o-cmt").value||null};
-  ask("ยืนยันคำสั่ง Pending",`${pk.label.toUpperCase()} ${sz.text} ${st.sym}\nราคา ${fmt(lv.price)}   (${pk.why})\nSL ${fmt(lv.sl)}   TP ${fmt(lv.tp)}\n\n${estimate([side])}\n\nถ้าราคาตลาดวิ่งข้ามราคานี้ก่อนกดส่ง server จะเลือก Limit/Stop ใหม่ตามราคาตอนส่ง`,
-    async()=>{msg(true,"กำลังส่ง…");try{const r=await api("/api/order/pending",body);
-      msg(r.ok,(r.ok?`วาง ${(r.kind||"").replace("_"," ")} ${r.volume??""} lot แล้ว ✓ ticket ${r.ticket??"-"}  `:"MT5 ไม่รับคำสั่ง: ")+replyText(r));refreshOpen()}catch(e){msg(false,e.message)}});
+  confirmMutation("ยืนยันคำสั่ง Pending",`${pk.label.toUpperCase()} ${sz.text} ${st.sym}\nราคา ${fmt(lv.price)} (${pk.why})\nSL ${fmt(lv.sl)}   TP ${fmt(lv.tp)}\n\n${estimate([side])}\n\nถ้าราคาตลาดข้ามระดับนี้ server จะตรวจชนิด Limit/Stop ใหม่ตอนส่ง`,"/api/order/pending",body);
 };
+
 
 /* ---------- lot size: fixed or from risk ---------- */
 // The server computes the lot again from the risk and the SL when the order is sent (live price, account balance);
@@ -534,6 +656,7 @@ function sizing(side,lv){                  // {body, text} for an order, or null
   if(!(r.value>0)){msg(false,"ใส่ค่า risk ก่อน");return null}
   if(!lv.sl){msg(false,"โหมด risk ต้องตั้ง Stop Loss ก่อน (lot คำนวณจากระยะ SL)");return null}
   const z=st.sized[side];
+  if(st.status?.capabilities?.risk_sizing!==true||!z||st.sizedKey!==sizeKey()||Date.now()-st.sizedAt>5000){msg(false,"รอผลคำนวณ risk ปัจจุบันที่ยืนยันแล้วก่อนส่ง");return null}
   const what=r.mode==="percent"?`${r.value}% ของ balance`:`${money(r.value)} ${st.acct?.currency||""}`;
   return {body:{risk:r},text:`${z?.volume??"?"} lot (risk ${what}; คำนวณใหม่ตอนส่ง)`};
 }
@@ -547,58 +670,80 @@ function setSize(z){
 }
 $("sizemode").addEventListener("click",e=>{const b=e.target.closest("[data-z]");if(b)setSize(b.dataset.z)});
 $("o-risk").addEventListener("input",()=>{ls("mt-risk-"+st.size,$("o-risk").value);scheduleSize()});
-let sizeTimer=null;function scheduleSize(){clearTimeout(sizeTimer);sizeTimer=setTimeout(updateSize,300)}
+let sizeTimer=null;
+function sizeKey(){return JSON.stringify([st.accountRevision,st.acct?.identity,st.sym,st.size,st.mode,st.draftSide,st.quote?.bid,st.quote?.ask,st.spec?.point,st.acct?.balance,$("o-kind").value,$("o-risk").value,$("o-sl").value,$("o-tp").value,$("o-price").value])}
+function scheduleSize(){st.sizeSeq++;st.sized={};clearTimeout(sizeTimer);if(st.size!=="fixed")$("risk-out").textContent="กำลังคำนวณใหม่…";sizeTimer=setTimeout(updateSize,300)}
 async function updateSize(){
+  const seq=++st.sizeSeq,key=sizeKey();st.sized={};
   if(st.size==="fixed"||!st.sym)return;
-  const r=riskSpec(),kind=$("o-kind").value;
-  const sides=kind==="market"?(st.draftSide?[st.draftSide]:["buy","sell"]):[kind];
-  const out=[];
-  if(!(r.value>0))out.push("ใส่ค่า risk");
+  const valid=()=>seq===st.sizeSeq&&key===sizeKey();
+  const r=riskSpec(),kind=$("o-kind").value,symbol=st.sym;
+  const sides=kind==="market"?(st.draftSide?[st.draftSide]:["buy","sell"]):[kind],out=[],sized={};
+  if(st.status?.capabilities?.risk_sizing!==true||blockedReason(kind==="market"?"/api/order/market":"/api/order/pending"))out.push("รอข้อมูลบัญชี/ราคาปัจจุบัน และความสามารถคำนวณ risk");
+  else if(!(r.value>0))out.push("ใส่ค่า risk");
   else for(const side of sides){
     const lv=levels(side);
-    if(!lv.sl){st.sized[side]=null;out.push(`${side.toUpperCase()}: ตั้ง SL ก่อน แล้ว lot จะคำนวณให้`);continue}
+    if(!lv.sl){out.push(`${side.toUpperCase()}: ตั้ง SL ก่อน แล้ว lot จะคำนวณให้`);continue}
     if(kind!=="market"&&!lv.price){out.push("ตั้งราคา pending ก่อน");continue}
     try{
-      const z=await api("/api/size",{symbol:st.sym,side,sl:lv.sl,price:kind==="market"?null:lv.price,risk:r});
-      st.sized[side]=z;
-      out.push(`${side.toUpperCase()} ≈ <b class="am">${z.volume} lot</b> · เสียที่ SL ≈ ${money(z.loss_at_sl)} ${z.currency} (เป้า ${money(z.risk_money)})`+
-        (z.capped?`<br><span class="rd">ถูกจำกัดที่ ${z.cap} lot (max lot ใน Settings / ของ symbol)</span>`:"")+
-        (z.rate!==1?`<br><span class="mu">แปลงค่าเงินด้วย ${esc(z.rate_from)}</span>`:""));
-    }catch(e){st.sized[side]=null;out.push(`<span class="rd">${side.toUpperCase()}: ${esc(e.message)}</span>`)}
+      const z=await api("/api/size",{symbol,side,sl:lv.sl,price:kind==="market"?null:lv.price,risk:r});
+      if(!valid())return;
+      if(z.account_identity!==st.acct?.identity)throw Error("ผลคำนวณไม่ตรงกับบัญชีปัจจุบัน");
+      sized[side]=z;
+      out.push(`${side.toUpperCase()} ≈ <b class="am">${esc(z.volume)} lot</b> · เสียที่ SL ≈ ${money(z.loss_at_sl)} ${esc(z.currency)} (เป้า ${money(z.risk_money)})`+
+        (z.capped?`<br><span class="rd">ถูกจำกัดที่ ${esc(z.cap)} lot</span>`:"")+(z.rate!==1?`<br><span class="mu">แปลงค่าเงินด้วย ${esc(z.rate_from)}</span>`:""));
+    }catch(e){if(!valid())return;out.push(`<span class="rd">${side.toUpperCase()}: ${esc(e.message)}</span>`)}
   }
-  $("risk-out").innerHTML=out.join("<br>");updateEstimate();
+  if(!valid())return;st.sized=sized;st.sizedKey=key;st.sizedAt=Date.now();$("risk-out").innerHTML=out.join("<br>");updateEstimate();
 }
+
 
 /* ---------- account, open trades, tabs ---------- */
 async function loadStatus(){
+  const seq=++st.statusSeq;
   try{
-    const s=await api("/api/status");
-    const on=s.connected;
-    $("conn").innerHTML=`<span class="dot${on?" on":""}"></span>${on?`<span>MT5 ${esc(s.account?.server||s.server?.name||"")}</span>`:`<span class="rd">${esc(s.error||"ไม่ได้เชื่อมต่อ")}</span>`}`;
-    st.status=s;
-    if(on){const a=s.account;st.acct=a;
-      $("acctype").innerHTML=`<span class="badge${a.type==="demo"?"":" real"}">${esc(String(a.type||"?").toUpperCase())}</span>${a.mcp_trade_allowed===false?' <span class="rd" title="MT5 ไม่อนุญาตเทรดผ่าน MCP">MCP trading OFF</span>':""}`;
+    const s=await api("/api/status");if(seq!==st.statusSeq)return false;
+    const on=s.connected===true,a=on?s.account:null,old=st.acct?.identity;
+    st.status=s;st.statusAt=Date.now();st.acct=a;
+    if(old!==a?.identity){st.accountRevision++;st.openSeq++;st.openAt=0;st.open={positions:[],orders:[]};st.edits={};st.chartKey="";st.chartSeq++;st.loadingChart=false;invalidateQuote("บัญชีเปลี่ยน กำลังตรวจราคาใหม่");closeModal();drawLines();renderTab()}
+    $("conn").innerHTML=`<span class="dot${on?" on":""}"></span>${on?`<span>MT5 ${esc(a?.server||s.server?.name||"")}</span>`:`<span class="rd">${esc(s.error||"ไม่ได้เชื่อมต่อ")}</span>`}`;
+    if(on&&a){
+      $("acctype").innerHTML=`<span class="badge${a.type==="demo"?"":" real"}">${esc(String(a.type||"?").toUpperCase())}</span>${a.mcp_trade_allowed===false?' <span class="rd">MCP trading OFF</span>':""}`;
       $("h-bal").textContent=money(a.balance);$("h-eq").textContent=money(a.equity);$("h-fm").textContent=money(a.margin_free);
-      const pl=Number(a.profit||0);$("h-pl").textContent=money(pl);$("h-pl").className="v num "+(pl>0?"gn":pl<0?"rd":"");
-      $("h-time").textContent=(s.server_time||"").replace("T"," ");
+      $("h-pl").textContent=money(a.profit);$("h-pl").className="v num "+(a.profit>0?"gn":a.profit<0?"rd":"");$("h-time").textContent=(s.server_time||"").replace("T"," ");
+    }else{["h-bal","h-eq","h-pl","h-fm","h-time"].forEach(id=>$(id).textContent="-");$("acctype").innerHTML="";invalidateQuote("MT5 ไม่ได้เชื่อมต่อ")}
+    const pending=s.execution?.pending?.[0],pendingAccount=pending?.account_identity||pending?.expected_account;
+    if(!st.intent&&pending&&validRequest(pending.request_id)&&validIdentity(pendingAccount)){
+      try{persistIntent({request_id:pending.request_id,expected_account:pendingAccount,path:pending.path,created_at:pending.created_at})}catch(e){st.intentError="บันทึกรหัสคำสั่งค้างไม่ได้"}
     }
-    return on;
-  }catch(e){$("conn").innerHTML=`<span class="dot"></span><span class="rd">${esc(e.message)}</span>`;return false}
+    const cap=s.capabilities||{};
+    $("s-capabilities").textContent=`รองรับ: ${Object.entries(cap).filter(([,v])=>v===true).map(([k])=>k).join(", ")||"ยังไม่ยืนยัน"} · ${cap.magic===true?"รองรับ Magic":"ไม่รองรับ Magic number"} · ${cap.partial_close===true?"รองรับปิดบางส่วน":"ปุ่มปิดในหน้านี้ปิดทั้งรายการ"}`;
+    updateControls();return on;
+  }catch(e){if(seq!==st.statusSeq)return false;st.statusAt=0;st.acct=null;st.accountRevision++;st.openAt=0;st.chartSeq++;st.chartKey="";st.loadingChart=false;$("conn").innerHTML=`<span class="dot"></span><span class="rd">${esc(e.message)}</span>`;["h-bal","h-eq","h-pl","h-fm","h-time"].forEach(id=>$(id).textContent="-");invalidateQuote(e.message);updateControls();return false}
 }
 async function refreshOpen(){
-  try{st.open=await api("/api/open");$("n-pos").textContent=st.open.positions.length;$("n-ord").textContent=st.open.orders.length;
+  const seq=++st.openSeq,account=st.acct?.identity,revision=st.accountRevision;
+  if(!validIdentity(account)){st.openAt=0;return}
+  try{
+    const result=await api("/api/open");if(seq!==st.openSeq||revision!==st.accountRevision||account!==st.acct?.identity)return;
+    if(result.account_identity!==account)throw Error("รายการไม่ตรงกับบัญชีที่เลือก กำลังตรวจใหม่");
+    st.open=result;st.openAt=Date.now();st.openError="";$("n-pos").textContent=result.positions.length;$("n-ord").textContent=result.orders.length;
     const typing=document.activeElement&&$("tabbody").contains(document.activeElement)&&document.activeElement.tagName==="INPUT";
-    if((st.tab==="pos"||st.tab==="ord")&&!typing)renderTab();drawLines()}catch(e){}
+    if((st.tab==="pos"||st.tab==="ord")&&!typing)renderTab();drawLines();
+  }catch(e){if(seq===st.openSeq){st.openAt=0;st.openError=e.message}}
+  finally{updateControls()}
 }
+
 $("tabs").addEventListener("click",e=>{const b=e.target.closest("[data-t]");if(!b)return;st.tab=b.dataset.t;
   document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x===b));renderTab(true)});
 
 async function renderTab(fetchNow){
-  const el=$("tabbody");
+  const el=$("tabbody"),seq=++st.tabSeq,account=st.accountRevision,tab=st.tab;
+  const current=()=>seq===st.tabSeq&&account===st.accountRevision&&tab===st.tab;
   if(st.tab==="pos"){
     const P=st.open.positions;
     el.innerHTML=P.length?`<table><tr><th></th><th style="text-align:left">Symbol</th><th>ประเภท</th><th>Lot</th><th>ราคาเปิด</th><th>SL</th><th>TP</th><th>ราคาปัจจุบัน</th><th>กำไร</th><th>Ticket</th><th>เวลาเปิด</th></tr>${P.map(p=>{
-      const t=ticketOf(p),pr=Number(p.profit||0),d=Number((st.symbols.find(s=>s.symbol===p.symbol)||{}).digits??5);
+      const t=ticketOf(p),pr=p.profit==null?null:Number(p.profit),d=Number((st.symbols.find(s=>s.symbol===p.symbol)||{}).digits??5);
       return `<tr><td><button class="mini" data-close="${t}" data-s="${esc(p.symbol)}" data-v="${p.volume??p.volume_current??""}" style="border-color:#7f1d1d">ปิด</button> <button class="mini" data-mod="${t}" data-s="${esc(p.symbol)}">แก้ SL/TP</button></td>
       <td style="text-align:left">${esc(p.symbol)}</td><td class="${sideOf(p)==="buy"?"up":"down"}">${sideOf(p)}</td><td class="num">${p.volume??p.volume_current??""}</td><td class="num">${fmt(p.price_open??p.open_price,d)}</td>
       <td><input class="num" style="width:84px" data-sl="${t}" value="${st.edits[t]?.sl??(p.sl&&Number(p.sl)>0?fmt(p.sl,d):"")}"></td><td><input class="num" style="width:84px" data-tp="${t}" value="${st.edits[t]?.tp??(p.tp&&Number(p.tp)>0?fmt(p.tp,d):"")}"></td>
@@ -613,35 +758,31 @@ async function renderTab(fetchNow){
       <td class="num">${t}</td><td class="num">${esc(String(o.time_setup??o.time??"").replace("T"," "))}</td></tr>`}).join("")}</table>`:`<div class="empty">ไม่มีคำสั่ง pending</div>`;
   }else if(st.tab==="hist"){
     if(fetchNow)el.innerHTML=`<div class="empty">กำลังโหลด…</div>`;
-    try{const h=await api("/api/history?days=7");const H=h.positions;
-      el.innerHTML=H.length?`<table><tr><th>Symbol</th><th>Ticket</th><th>เปิด</th><th>ปิด</th><th>ประเภท</th><th>Lot</th><th>ราคาเปิด</th><th>ราคาปิด</th><th>กำไร</th><th>Comment</th></tr>${H.map(p=>{const pr=Number(p.profit||0);
-        return `<tr><td>${esc(p.symbol)}</td><td class="num">${ticketOf(p)??""}</td><td class="num">${esc(String(p.open_time??p.time_open??"").replace("T"," "))}</td><td class="num">${esc(String(p.close_time??"").replace("T"," "))}</td><td class="${sideOf(p)==="buy"?"up":"down"}">${sideOf(p)}</td><td class="num">${p.volume??""}</td><td class="num">${p.open_price??p.price_open??""}</td><td class="num">${p.close_price??p.price_close??""}</td><td class="num ${pr>0?"gn":pr<0?"rd":""}">${money(pr)}</td><td>${esc(p.comment||"")}</td></tr>`}).join("")}</table>`:`<div class="empty">ไม่มีประวัติ 7 วันล่าสุด</div>`}
-    catch(e){el.innerHTML=`<div class="empty rd">${esc(e.message)}</div>`}
+    try{const h=await api("/api/history?days=7");if(!current())return;if(h.account_identity!==st.acct?.identity)throw Error("ประวัติไม่ตรงกับบัญชีปัจจุบัน");const H=h.positions;
+      el.innerHTML=H.length?`<table><tr><th>Symbol</th><th>Ticket</th><th>เปิด</th><th>ปิด</th><th>ประเภท</th><th>Lot</th><th>ราคาเปิด</th><th>ราคาปิด</th><th>กำไร</th><th>Commission</th><th>Swap</th><th>Fee</th><th>สุทธิ</th><th>Comment</th></tr>${H.map(p=>{const pr=p.profit==null?null:Number(p.profit);
+        return `<tr><td>${esc(p.symbol)}</td><td class="num">${ticketOf(p)??""}</td><td class="num">${esc(String(p.open_time??p.time_open??"").replace("T"," "))}</td><td class="num">${esc(String(p.close_time??"").replace("T"," "))}</td><td class="${sideOf(p)==="buy"?"up":"down"}">${sideOf(p)}</td><td class="num">${p.volume??""}</td><td class="num">${p.open_price??p.price_open??""}</td><td class="num">${p.close_price??p.price_close??""}</td><td class="num ${pr>0?"gn":pr<0?"rd":""}">${money(p.profit)}</td><td>${money(p.commission)}</td><td>${money(p.swap)}</td><td>${money(p.fee)}</td><td>${p.net_profit_verified===true?money(p.net_profit):"-"}</td><td>${esc(p.comment||"")}</td></tr>`}).join("")}</table>`:`<div class="empty">ไม่มีประวัติ 7 วันล่าสุด</div>`}
+    catch(e){if(!current())return;el.innerHTML=`<div class="empty rd">${esc(e.message)}</div>`}
   }else{
-    try{const J=await api("/api/journal?limit=150");
-      el.innerHTML=J.length?`<table><tr><th>เวลา (เครื่องนี้)</th><th style="text-align:left">คำสั่ง</th><th>ผล</th><th style="text-align:left">รายละเอียด</th></tr>${J.map(j=>`<tr><td class="num">${esc(j.time.replace("T"," "))}</td><td style="text-align:left">${esc(j.kind||j.tool)} ${esc(j.args?.symbol||"")} ${esc(j.args?.type||"")} ${esc(j.args?.volume??"")}</td><td class="${j.ok?"gn":"rd"}">${j.ok?"OK":"ไม่ผ่าน"}</td><td style="text-align:left;white-space:normal">${esc(j.error||replyText(j))}</td></tr>`).join("")}</table>`:`<div class="empty">ยังไม่มีคำสั่งจากแอปนี้</div>`}
-    catch(e){el.innerHTML=`<div class="empty rd">${esc(e.message)}</div>`}
+    try{const J=await api("/api/journal?limit=150");if(!current())return;
+      el.innerHTML=J.length?`<table><tr><th>เวลา (เครื่องนี้)</th><th style="text-align:left">คำสั่ง</th><th>ผล</th><th style="text-align:left">รายละเอียด</th></tr>${J.map(j=>`<tr><td class="num">${esc(j.time.replace("T"," "))}</td><td style="text-align:left">${esc(j.kind||j.tool)} ${esc(j.args?.symbol||"")} ${esc(j.args?.type||"")} ${esc(j.args?.volume??"")}</td><td class="${j.ok?"gn":"rd"}">${esc(j.execution_state||(j.ok?"รับคำตอบแล้ว (ไม่ยืนยัน fill)":"ไม่ผ่าน"))}</td><td style="text-align:left;white-space:normal">${esc(j.error||replyText(j))}</td></tr>`).join("")}</table>`:`<div class="empty">ยังไม่มีคำสั่งจากแอปนี้</div>`}
+    catch(e){if(!current())return;el.innerHTML=`<div class="empty rd">${esc(e.message)}</div>`}
   }
+  updateControls();
 }
 $("tabbody").addEventListener("input",e=>{const i=e.target,t=i.dataset.sl||i.dataset.tp;if(!t)return;
   st.edits[t]={...(st.edits[t]||{}),[i.dataset.sl?"sl":"tp"]:i.value}});
 $("tabbody").addEventListener("click",e=>{
   const b=e.target.closest("button");if(!b)return;
-  if(b.dataset.mod){const t=b.dataset.mod,sl=document.querySelector(`[data-sl="${t}"]`).value,tp=document.querySelector(`[data-tp="${t}"]`).value;
-    ask("แก้ SL/TP",`#${t} ${b.dataset.s}\nSL ${sl||"ไม่ตั้ง"}   TP ${tp||"ไม่ตั้ง"}`,async()=>{
-      try{const r=await api("/api/position/modify",{symbol:b.dataset.s,ticket:Number(t),sl:sl?Number(sl):null,tp:tp?Number(tp):null});
-        if(r.ok)delete st.edits[t];msg(r.ok,(r.ok?"แก้แล้ว ✓ ":"MT5 ไม่รับ: ")+replyText(r));refreshOpen()}catch(e){msg(false,e.message)}})}
-  if(b.dataset.close){const t=b.dataset.close;
-    ask("ปิดโพซิชัน",`ปิด #${t} ${b.dataset.s} ${b.dataset.v} lot ที่ราคาตลาด`,async()=>{
-      try{const r=await api("/api/position/close",{symbol:b.dataset.s,ticket:Number(t)});
-        msg(r.ok,(r.ok?"ปิดแล้ว ✓ ":"MT5 ไม่รับ: ")+replyText(r));refreshOpen()}catch(e){msg(false,e.message)}})}
-  if(b.dataset.omod){const t=b.dataset.omod,sl=document.querySelector(`[data-sl="${t}"]`).value,tp=document.querySelector(`[data-tp="${t}"]`).value;
-    modifyOrder({ticket:t,symbol:b.dataset.s},sl?Number(sl):0,tp?Number(tp):0,"แก้ SL/TP ของ pending")}
-  if(b.dataset.del){const t=b.dataset.del;
-    ask("ลบคำสั่ง pending",`ลบ #${t} ${b.dataset.s}`,async()=>{
-      try{const r=await api("/api/order/delete",{symbol:b.dataset.s,ticket:Number(t)});
-        msg(r.ok,(r.ok?"ลบแล้ว ✓ ":"MT5 ไม่รับ: ")+replyText(r));refreshOpen()}catch(e){msg(false,e.message)}})}
+  const t=exactTicket(b.dataset.mod||b.dataset.close||b.dataset.omod||b.dataset.del);if(!t){msg(false,"Ticket ไม่ถูกต้อง ยังไม่ส่งคำสั่ง");return}
+  if(b.dataset.mod||b.dataset.omod){
+    const sl=document.querySelector(`[data-sl="${t}"]`).value,tp=document.querySelector(`[data-tp="${t}"]`).value;
+    const body={symbol:b.dataset.s,ticket:t,sl:sl?Number(sl):0,tp:tp?Number(tp):0};
+    confirmMutation("แก้ SL/TP",`#${t} ${b.dataset.s}\nSL ${sl||"ลบ SL"}   TP ${tp||"ลบ TP"}`,b.dataset.mod?"/api/position/modify":"/api/order/modify",body);
+  }else if(b.dataset.close){
+    confirmMutation("ปิดโพซิชัน",`ปิดทั้งรายการ #${t} ${b.dataset.s} ${b.dataset.v} lot ที่ราคาตลาด`,"/api/position/close",{symbol:b.dataset.s,ticket:t});
+  }else if(b.dataset.del){confirmMutation("ลบคำสั่ง pending",`ลบ #${t} ${b.dataset.s}`,"/api/order/delete",{symbol:b.dataset.s,ticket:t})}
 });
+
 
 /* ---------- settings ---------- */
 $("btn-settings").onclick=()=>{const s=st.status?.settings||{};
@@ -650,10 +791,11 @@ $("btn-settings").onclick=()=>{const s=st.status?.settings||{};
   $("s-msg").className="msg";$("settings").style.display="flex"};
 $("s-close").onclick=()=>$("settings").style.display="none";
 $("s-save").onclick=async()=>{
+  if(st.intent||st.sending||st.intentError||st.status?.execution?.blocked)return;
   const m=$("s-msg");m.className="msg ok";m.textContent="กำลังบันทึก…";
   try{
     if(!$("s-demo").checked&&!confirm("ปิด demo only = แอปจะส่งคำสั่งเข้าบัญชีเงินจริงได้ ยืนยัน?")){$("s-demo").checked=true}
-    await api("/api/settings",{url:$("s-url").value||null,max_volume:Number($("s-max").value)||null,magic:Number($("s-magic").value)||0,comment:$("s-cmt").value,demo_only:$("s-demo").checked});
+    await api("/api/settings",{url:$("s-url").value||null,max_volume:Number($("s-max").value)||null,magic:st.status?.capabilities?.magic===true?(Number($("s-magic").value)||0):0,comment:$("s-cmt").value,demo_only:$("s-demo").checked});
     if($("s-key").value.trim())await api("/api/key",{key:$("s-key").value.trim()});
     $("s-key").value="";
     const on=await loadStatus();
@@ -663,6 +805,7 @@ $("s-save").onclick=async()=>{
 };
 
 $("s-reset").onclick=async()=>{
+  if(st.intent||st.sending||st.intentError||st.status?.execution?.blocked)return;
   const all=$("s-resetall").checked,m=$("s-msg");
   if(!confirm(`Reset การเชื่อมต่อ MT5?\n\n• ตัดการเชื่อมต่อ MCP ตอนนี้\n• ลบ API key ที่แอปนี้บันทึกไว้\n• URL กลับเป็น http://127.0.0.1:22346/mcp${all?"\n• คืนค่า max lot / magic / comment / demo only เป็นค่าเริ่มต้น":""}\n\nโพซิชันและออเดอร์ใน MT5 ยังอยู่ตามเดิม`))return;
   try{
@@ -681,6 +824,8 @@ $("s-reset").onclick=async()=>{
   }catch(e){m.className="msg err";m.textContent=e.message}
 };
 
+document.addEventListener("visibilitychange",()=>{if(!document.hidden){st.statusAt=0;st.openAt=0;invalidateQuote("กลับมาที่หน้าจอ กำลังตรวจข้อมูลใหม่");loadStatus().then(()=>{loadQuote();refreshOpen();refreshExecution()})}});
+
 /* ---------- loops ---------- */
 let busy={};
 function every(ms,name,fn){const tick=async()=>{if(!busy[name]&&!document.hidden){busy[name]=1;try{await fn()}finally{busy[name]=0}}};tick();setInterval(tick,ms)}
@@ -692,7 +837,8 @@ function every(ms,name,fn){const tick=async()=>{if(!busy[name]&&!document.hidden
   await loadSymbols();
   if(st.sym)selectSymbol(st.sym);
   every(1000,"q",loadQuote);every(3000,"z",updateSize);every(2000,"c",()=>loadChart(false));every(2000,"o",refreshOpen);
-  every(3000,"w",loadSymbols);every(5000,"s",loadStatus);
+  every(3000,"w",loadSymbols);every(5000,"s",loadStatus);every(3000,"execution",refreshExecution);
+  setInterval(updateControls,1000);updateControls();
 })();
 </script>
 </body>
