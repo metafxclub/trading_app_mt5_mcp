@@ -1,0 +1,4 @@
+# Keep integrity-checked assets byte-for-byte identical on Windows checkouts.
+* text=auto eol=lf
+*.cmd text eol=crlf
+assets/lightweight-charts.js -text
